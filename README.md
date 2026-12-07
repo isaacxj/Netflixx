@@ -92,14 +92,37 @@ create a login the first time; do it.
 4. **Prowlarr** (9696): add your indexers. Settings → Apps → add Sonarr
    (`http://sonarr:8989`) and Radarr (`http://radarr:7878`) with their API keys
    (Settings → General in each).
-5. **Bazarr** (6767): connect Sonarr and Radarr the same way, then pick languages and
-   subtitle providers.
+5. **Bazarr** (6767): connect Sonarr and Radarr the same way. Settings → Languages: a
+   profile **English** with two rows, English (normal, so hearing-impaired is only a
+   fallback) and English **forced**; make it the default for series and movies, and give
+   it to everything already there (Series/Movies → Mass Edit). Settings → Providers:
+   OpenSubtitles.com (your login), Gestdown, TVsubtitles, YIFY Subtitles, Embedded
+   Subtitles. Settings → Subtitles: tick "Ignore embedded PGS" and "Ignore embedded
+   VobSub". Then System → Tasks → run "Sync with Sonarr", "Sync with Radarr" and both
+   "Search for Missing … Subtitles".
 6. **Jellyfin** (8096): libraries Movies → `/data/media/movies`, Shows → `/data/media/tv`.
    Dashboard → Playback → Transcoding: **Intel QuickSync (QSV)**, device
    `/dev/dri/renderD129` (the one `check.sh` printed). Tick hardware decoding for
    H264, HEVC and VP9, and leave AV1 unticked (the 8th-gen chip can't decode it).
 7. **Seerr** (5055): sign in with Jellyfin at `http://jellyfin:8096`, then add Sonarr and
    Radarr.
+8. **Intro Skipper** (in Jellyfin): Dashboard → Plugins → Repositories → **+**, URL
+   `https://intro-skipper.org/manifest.json`. Install **Intro Skipper** from the catalogue
+   (it offers only the build for your Jellyfin version), restart Jellyfin, then run
+   Dashboard → Scheduled Tasks → "Detect and Analyze Media Segments". In the Movies
+   library's settings, untick Intro Skipper under Media Segment Providers so it only
+   works on shows.
+
+`scripts/configure-apps.sh` does all of these through the apps' APIs, and is safe to run
+again. To hand Bazarr your OpenSubtitles.com login (it goes only into Bazarr, never into
+the repo or your shell history):
+
+```bash
+read -rp 'OpenSubtitles.com user: ' OPENSUBTITLESCOM_USER; read -rsp 'Password: ' OPENSUBTITLESCOM_PASS; echo
+OPENSUBTITLESCOM_USER=$OPENSUBTITLESCOM_USER OPENSUBTITLESCOM_PASS=$OPENSUBTITLESCOM_PASS scripts/configure-apps.sh bazarr
+```
+
+Without them it leaves Bazarr's saved login alone.
 
 Containers find each other by name (`sonarr`, `jellyfin`), because compose puts them on one
 private network. qBittorrent answers as `gluetun`, since it lives inside that container's
