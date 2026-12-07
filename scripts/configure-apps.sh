@@ -10,6 +10,8 @@
 #   QBIT_USER (default admin), QBIT_PASS        qBittorrent's Web UI login
 #   JELLYFIN_USER, JELLYFIN_PASS                Jellyfin admin. On a fresh Jellyfin this
 #                                               creates that account; Seerr signs in with it.
+#   OPENSUBTITLESCOM_USER, OPENSUBTITLESCOM_PASS optional. Sent to Bazarr only when set;
+#                                               otherwise its saved login is left alone.
 # API keys are read from each app's own config under config/.
 #
 # It never adds indexers to Prowlarr; those are your choice.
@@ -191,6 +193,21 @@ prowlarr() {
 }
 
 # ------------------------------------------------------------------------ Bazarr
+# Subtitle sites Bazarr searches. opensubtitlescom needs an account (OPENSUBTITLESCOM_USER
+# and _PASS, only sent when set, never stored here); the rest need none. embeddedsubtitles
+# uses English text subtitles already inside the video file.
+BAZARR_PROVIDERS=(opensubtitlescom gestdown tvsubtitles yifysubtitles embeddedsubtitles)
+
+# bz_task ID: start one of Bazarr's scheduled tasks and wait (up to 10 min) for it to finish.
+bz_task() {
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode "taskid=$1" >/dev/null || return 1
+  local i
+  for i in $(seq 1 120); do
+    sleep 5
+    req GET "$BAZARR/api/system/tasks?taskid=$1" "${h[@]}" | jq -e '.data[0].job_running' >/dev/null || return 0
+  done
+}
+
 bazarr() {
   echo "Bazarr"
   local key h profiles english status
@@ -198,14 +215,29 @@ bazarr() {
   [ -n "$key" ] || { bad "no API key in config/bazarr/config/config.yaml"; return 1; }
   h=(-H "X-API-KEY: $key")
 
-  # Keep any profiles already there; add an English one if it's missing.
+  # The English profile, rebuilt every run so it always matches this script:
+  #   1. English, hi False: "hearing-impaired not required". Bazarr scores normal subtitles
+  #      above HI ones, so it takes normal when it can and HI when that's all there is.
+  #   2. English forced: just the foreign-language lines (a film's alien or Spanish scenes).
+  # Bazarr deletes any profile left out of what we send, so the others are sent back as-is.
   profiles=$(req GET "$BAZARR/api/system/languages/profiles" "${h[@]}") || { bad "read language profiles"; return 1; }
-  profiles=$(jq -c 'if any(.[]; .name=="English") then . else
-    . + [{profileId: ((map(.profileId) | max // 0) + 1), name: "English", cutoff: null,
-          items: [{id: 1, language: "en", audio_exclude: "False", audio_only_include: "False",
-                   hi: "False", forced: "False"}],
-          mustContain: [], mustNotContain: [], originalFormat: 0, tag: null}] end' <<<"$profiles")
+  profiles=$(jq -c '
+    ((map(select(.name=="English"))[0].profileId) // ((map(.profileId) | max // 0) + 1)) as $id
+    | map(select(.name != "English"))
+    + [{profileId: $id, name: "English", cutoff: null,
+        items: [{id: 1, language: "en", audio_exclude: "False", audio_only_include: "False",
+                 hi: "False", forced: "False"},
+                {id: 2, language: "en", audio_exclude: "False", audio_only_include: "False",
+                 hi: "False", forced: "True"}],
+        mustContain: [], mustNotContain: [], originalFormat: 0, tag: null}]' <<<"$profiles")
   english=$(jq '[.[] | select(.name=="English")][0].profileId' <<<"$profiles")
+
+  local p providers=()
+  for p in "${BAZARR_PROVIDERS[@]}"; do providers+=(--data-urlencode "settings-general-enabled_providers=$p"); done
+  local login=()
+  [ -n "${OPENSUBTITLESCOM_USER:-}" ] && [ -n "${OPENSUBTITLESCOM_PASS:-}" ] && login=(
+    --data-urlencode "settings-opensubtitlescom-username=$OPENSUBTITLESCOM_USER"
+    --data-urlencode "settings-opensubtitlescom-password=$OPENSUBTITLESCOM_PASS")
 
   req POST "$BAZARR/api/system/settings" "${h[@]}" \
     --data-urlencode "settings-general-use_sonarr=true" \
@@ -225,9 +257,18 @@ bazarr() {
     --data-urlencode "settings-general-serie_default_enabled=true" \
     --data-urlencode "settings-general-serie_default_profile=$english" \
     --data-urlencode "settings-general-movie_default_enabled=true" \
-    --data-urlencode "settings-general-movie_default_profile=$english" >/dev/null \
+    --data-urlencode "settings-general-movie_default_profile=$english" \
+    --data-urlencode "settings-general-ignore_pgs_subs=true" \
+    --data-urlencode "settings-general-ignore_vobsub_subs=true" \
+    "${providers[@]}" "${login[@]}" >/dev/null \
     || { bad "save settings"; return 1; }
-  ok "English profile (id $english), the default for new shows and movies"
+  ok "English profile (id $english): normal subs, HI as fallback, forced; default for new shows and movies"
+  ok "providers: ${BAZARR_PROVIDERS[*]}"
+  if [ ${#login[@]} -gt 0 ]; then ok "OpenSubtitles.com login sent"
+  else ok "OpenSubtitles.com login left as it is (set OPENSUBTITLESCOM_USER/_PASS to change it)"; fi
+  # Image subtitles (PGS, VobSub) inside a file don't count as "has English", because
+  # most TV apps can't draw them and Jellyfin has to burn them in, re-encoding the video.
+  ok "embedded PGS/VobSub subtitles ignored, so a text .srt is fetched instead"
 
   # Bazarr reports the Sonarr/Radarr versions once it has reached them.
   local i
@@ -239,8 +280,32 @@ bazarr() {
   local sv rv
   sv=$(jq -r '.data.sonarr_version // ""' <<<"$status" 2>/dev/null)
   rv=$(jq -r '.data.radarr_version // ""' <<<"$status" 2>/dev/null)
-  [ -n "$sv" ] && ok "connected to Sonarr $sv at sonarr:8989" || bad "Bazarr can't reach Sonarr"
-  [ -n "$rv" ] && ok "connected to Radarr $rv at radarr:7878" || bad "Bazarr can't reach Radarr"
+  [ -n "$sv" ] && ok "connected to Sonarr $sv at sonarr:8989" || { bad "Bazarr can't reach Sonarr"; return 1; }
+  [ -n "$rv" ] && ok "connected to Radarr $rv at radarr:7878" || { bad "Bazarr can't reach Radarr"; return 1; }
+
+  # Pull the full library in, then give everything the English profile. The default
+  # profile only applies to shows and movies added after it was set.
+  bz_task update_series && bz_task update_movies || { bad "sync from Sonarr/Radarr"; return 1; }
+  local kind idf ids args n
+  for kind in series movies; do
+    [ $kind = series ] && idf=sonarrSeriesId || idf=radarrId
+    ids=$(req GET "$BAZARR/api/$kind" "${h[@]}" | jq -r ".data[].$idf") || { bad "list $kind"; continue; }
+    args=(); n=0
+    for i in $ids; do
+      args+=(--data-urlencode "$([ $kind = series ] && echo seriesid || echo radarrid)=$i"
+             --data-urlencode "profileid=$english"); n=$((n+1))
+    done
+    if [ $n -gt 0 ]; then
+      req POST "$BAZARR/api/$kind" "${h[@]}" "${args[@]}" >/dev/null || { bad "set profile on $kind"; continue; }
+    fi
+    ok "synced $n $kind, all on the English profile"
+  done
+
+  # Search now rather than waiting for the six-hourly run. Downloads keep going in the
+  # background; Bazarr's History page shows them arrive.
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode taskid=wanted_search_missing_subtitles_series >/dev/null &&
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode taskid=wanted_search_missing_subtitles_movies >/dev/null \
+    && ok "search for missing subtitles started (episodes and movies)" || bad "start missing-subtitles search"
 }
 
 # ---------------------------------------------------------------------- Jellyfin
