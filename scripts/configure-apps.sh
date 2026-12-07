@@ -4,7 +4,7 @@
 #
 #   scripts/configure-apps.sh            everything, in order
 #   scripts/configure-apps.sh sonarr     just some: qbittorrent sonarr radarr prowlarr
-#                                        bazarr jellyfin seerr
+#                                        bazarr jellyfin introskipper seerr
 #
 # Passwords come from the environment, or it asks (nothing is written to disk):
 #   QBIT_USER (default admin), QBIT_PASS        qBittorrent's Web UI login
@@ -311,11 +311,20 @@ bazarr() {
 # ---------------------------------------------------------------------- Jellyfin
 jf_auth() { echo "MediaBrowser Client=\"netflixx-configure\", Device=\"stx-server\", DeviceId=\"netflixx-configure\", Version=\"1.0\"${1:+, Token=\"$1\"}"; }
 
+# jf_signin: sign in as the Jellyfin admin; sets JF_H to the header for later calls.
+jf_signin() {
+  local token
+  token=$(json POST "$JELLYFIN/Users/AuthenticateByName" \
+    "$(jq -n --arg u "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Username:$u, Pw:$p}')" \
+    -H "Authorization: $(jf_auth)" | jq -r .AccessToken) || { bad "sign in as $JELLYFIN_USER"; return 1; }
+  JF_H=(-H "Authorization: $(jf_auth "$token")")
+}
+
 jellyfin() {
   echo "Jellyfin"
   ask JELLYFIN_USER "Jellyfin admin username"
   ask JELLYFIN_PASS "Jellyfin admin password" secret
-  local done_ creds token h
+  local done_ creds h
   done_=$(req GET "$JELLYFIN/System/Info/Public" | jq -r .StartupWizardCompleted) || { bad "not answering"; return 1; }
   creds=$(jq -n --arg n "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Name:$n, Password:$p}')
   if [ "$done_" != true ]; then
@@ -330,10 +339,8 @@ jellyfin() {
     ok "startup wizard was already finished"
   fi
 
-  token=$(json POST "$JELLYFIN/Users/AuthenticateByName" \
-    "$(jq -n --arg u "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Username:$u, Pw:$p}')" \
-    -H "Authorization: $(jf_auth)" | jq -r .AccessToken) || { bad "sign in as $JELLYFIN_USER"; return 1; }
-  h=(-H "Authorization: $(jf_auth "$token")")
+  jf_signin || return 1
+  h=("${JF_H[@]}")
 
   local folders lib name type path
   folders=$(req GET "$JELLYFIN/Library/VirtualFolders" "${h[@]}") || { bad "read libraries"; return 1; }
@@ -364,6 +371,99 @@ jellyfin() {
   else
     bad "transcoding settings didn't stick"
   fi
+  req POST "$JELLYFIN/Sessions/Logout" "${h[@]}" >/dev/null || true
+}
+
+# ------------------------------------------------------------- Intro Skipper
+# Finds intros, recaps, credits and previews by comparing the audio of episodes in a
+# season, and saves them as Jellyfin "media segments" that the TV app can skip.
+# Repository URL from the project's README; it answers each Jellyfin with the builds made
+# for that version (10.11.x gets the 1.10.11.x line).
+INTRO_SKIPPER_REPO=https://intro-skipper.org/manifest.json
+INTRO_SKIPPER_NAME="Intro Skipper"
+
+jf_wait() { # jf_wait: wait up to 3 min for Jellyfin to answer again after a restart
+  local i
+  sleep 10
+  for i in $(seq 1 36); do
+    req GET "$JELLYFIN/System/Info/Public" >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+
+introskipper() {
+  echo "Intro Skipper"
+  ask JELLYFIN_USER "Jellyfin admin username"
+  ask JELLYFIN_PASS "Jellyfin admin password" secret
+  jf_signin || return 1
+  local h=("${JF_H[@]}") repos ver abi pkg pick plugins
+
+  ver=$(req GET "$JELLYFIN/System/Info/Public" | jq -r .Version) || { bad "not answering"; return 1; }
+  abi=$(cut -d. -f1-2 <<<"$ver")   # 10.11.3 -> 10.11
+
+  # 1. Plugin repository, added next to whatever is there already.
+  repos=$(req GET "$JELLYFIN/Repositories" "${h[@]}") || { bad "read repositories"; return 1; }
+  if jq -e --arg u "$INTRO_SKIPPER_REPO" 'any(.[]; .Url==$u)' <<<"$repos" >/dev/null; then
+    ok "repository $INTRO_SKIPPER_REPO (already there)"
+  else
+    json POST "$JELLYFIN/Repositories" \
+      "$(jq -c --arg u "$INTRO_SKIPPER_REPO" '. + [{Name:"Intro Skipper", Url:$u, Enabled:true}]' <<<"$repos")" \
+      "${h[@]}" >/dev/null && ok "repository $INTRO_SKIPPER_REPO" || { bad "add repository"; return 1; }
+  fi
+
+  # 2. Install the newest build made for this Jellyfin (targetAbi 10.11.x), unless it's in.
+  plugins=$(req GET "$JELLYFIN/Plugins" "${h[@]}") || { bad "read plugins"; return 1; }
+  if jq -e --arg n "$INTRO_SKIPPER_NAME" 'any(.[]; .Name==$n)' <<<"$plugins" >/dev/null; then
+    ok "plugin installed: $(jq -r --arg n "$INTRO_SKIPPER_NAME" '.[] | select(.Name==$n) | "\(.Version), \(.Status)"' <<<"$plugins")"
+  else
+    pkg=$(req GET "$JELLYFIN/Packages" "${h[@]}") || { bad "read plugin catalogue"; return 1; }
+    pick=$(jq -c --arg n "$INTRO_SKIPPER_NAME" --arg abi "$abi." '
+      [.[] | select(.name==$n)][0] as $p | $p.versions
+      | map(select(.targetAbi | startswith($abi)))
+      | sort_by(.version | split(".") | map(tonumber)) | last
+      | if . then {guid: $p.guid, version, repositoryUrl} else empty end' <<<"$pkg")
+    [ -n "$pick" ] || { bad "no $INTRO_SKIPPER_NAME build for Jellyfin $abi in the catalogue"; return 1; }
+    req POST "$JELLYFIN/Packages/Installed/$(jq -rn --arg n "$INTRO_SKIPPER_NAME" '$n|@uri')?$(jq -r '
+        "assemblyGuid=\(.guid)&version=\(.version)&repositoryUrl=\(.repositoryUrl|@uri)"' <<<"$pick")" \
+      "${h[@]}" >/dev/null || { bad "install $INTRO_SKIPPER_NAME"; return 1; }
+    ok "installing $INTRO_SKIPPER_NAME $(jq -r .version <<<"$pick") for Jellyfin $ver"
+    local i
+    for i in $(seq 1 30); do   # it downloads in the background; wait for it to land
+      sleep 2
+      req GET "$JELLYFIN/Plugins" "${h[@]}" | jq -e --arg n "$INTRO_SKIPPER_NAME" 'any(.[]; .Name==$n)' >/dev/null && break
+    done
+    req POST "$JELLYFIN/System/Restart" "${h[@]}" >/dev/null || { bad "restart Jellyfin"; return 1; }
+    jf_wait || { bad "Jellyfin didn't come back after the restart"; return 1; }
+    jf_signin || return 1; h=("${JF_H[@]}")
+    plugins=$(req GET "$JELLYFIN/Plugins" "${h[@]}")
+    [ "$(jq -r --arg n "$INTRO_SKIPPER_NAME" '.[] | select(.Name==$n) | .Status' <<<"$plugins")" = Active ] \
+      && ok "Jellyfin restarted, plugin active" || { bad "plugin not active after restart (Dashboard > Plugins)"; return 1; }
+  fi
+
+  # 3. Only the TV library. It has no library list of its own; Jellyfin's per-library
+  #    "media segment providers" setting decides. 10.11 matches a provider by its id,
+  #    newer versions by its name, so both go in. The id is Jellyfin's GetProviderId:
+  #    MD5 of the lower-case name as UTF-16, read as a .NET Guid (not a plain md5sum).
+  local folders movies opts pid=b0338b450421c081992860f1d02f261f
+  folders=$(req GET "$JELLYFIN/Library/VirtualFolders" "${h[@]}") || { bad "read libraries"; return 1; }
+  movies=$(jq -c '[.[] | select(.CollectionType=="movies")][]' <<<"$folders")
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
+    opts=$(jq -c --arg n "$INTRO_SKIPPER_NAME" --arg pid "$pid" '{Id: .ItemId, LibraryOptions: (.LibraryOptions
+      | .DisabledMediaSegmentProviders = (((.DisabledMediaSegmentProviders // []) + [$n, $pid]) | unique))}' <<<"$lib")
+    json POST "$JELLYFIN/Library/VirtualFolders/LibraryOptions" "$opts" "${h[@]}" >/dev/null \
+      && ok "off for the $(jq -r .Name <<<"$lib") library (TV only)" || bad "turn off for $(jq -r .Name <<<"$lib")"
+  done <<<"$movies"
+
+  # 4. Run the detection now; afterwards it runs on its own for new episodes. A whole
+  #    library takes a while (it reads each episode's audio), so this doesn't wait.
+  local task
+  task=$(req GET "$JELLYFIN/ScheduledTasks" "${h[@]}" | jq -r '.[] | select(.Key=="IntroSkipperDetectSegmentsTask") | .Id')
+  [ -n "$task" ] || { bad "detection task not found"; return 1; }
+  req POST "$JELLYFIN/ScheduledTasks/Running/$task" "${h[@]}" >/dev/null \
+    && ok "detection started (Dashboard > Scheduled Tasks > Detect and Analyze Media Segments)" \
+    || bad "start detection"
   req POST "$JELLYFIN/Sessions/Logout" "${h[@]}" >/dev/null || true
 }
 
@@ -427,10 +527,10 @@ seerr_arr() {
 
 # ---------------------------------------------------------------------------------
 steps=("$@")
-[ ${#steps[@]} -eq 0 ] && steps=(qbittorrent sonarr radarr prowlarr bazarr jellyfin seerr)
+[ ${#steps[@]} -eq 0 ] && steps=(qbittorrent sonarr radarr prowlarr bazarr jellyfin introskipper seerr)
 for s in "${steps[@]}"; do
   case "$s" in
-    qbittorrent|sonarr|radarr|prowlarr|bazarr|jellyfin|seerr) "$s" || failed=1 ;;
+    qbittorrent|sonarr|radarr|prowlarr|bazarr|jellyfin|introskipper|seerr) "$s" || failed=1 ;;
     *) echo "Unknown step: $s"; failed=1 ;;
   esac
 done
