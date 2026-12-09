@@ -4,12 +4,14 @@
 #
 #   scripts/configure-apps.sh            everything, in order
 #   scripts/configure-apps.sh sonarr     just some: qbittorrent sonarr radarr prowlarr
-#                                        bazarr jellyfin seerr
+#                                        bazarr jellyfin introskipper seerr
 #
 # Passwords come from the environment, or it asks (nothing is written to disk):
 #   QBIT_USER (default admin), QBIT_PASS        qBittorrent's Web UI login
 #   JELLYFIN_USER, JELLYFIN_PASS                Jellyfin admin. On a fresh Jellyfin this
 #                                               creates that account; Seerr signs in with it.
+#   OPENSUBTITLESCOM_USER, OPENSUBTITLESCOM_PASS optional. Sent to Bazarr only when set;
+#                                               otherwise its saved login is left alone.
 # API keys are read from each app's own config under config/.
 #
 # It never adds indexers to Prowlarr; those are your choice.
@@ -191,6 +193,21 @@ prowlarr() {
 }
 
 # ------------------------------------------------------------------------ Bazarr
+# Subtitle sites Bazarr searches. opensubtitlescom needs an account (OPENSUBTITLESCOM_USER
+# and _PASS, only sent when set, never stored here); the rest need none. embeddedsubtitles
+# uses English text subtitles already inside the video file.
+BAZARR_PROVIDERS=(opensubtitlescom gestdown tvsubtitles yifysubtitles embeddedsubtitles)
+
+# bz_task ID: start one of Bazarr's scheduled tasks and wait (up to 10 min) for it to finish.
+bz_task() {
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode "taskid=$1" >/dev/null || return 1
+  local i
+  for i in $(seq 1 120); do
+    sleep 5
+    req GET "$BAZARR/api/system/tasks?taskid=$1" "${h[@]}" | jq -e '.data[0].job_running' >/dev/null || return 0
+  done
+}
+
 bazarr() {
   echo "Bazarr"
   local key h profiles english status
@@ -198,14 +215,29 @@ bazarr() {
   [ -n "$key" ] || { bad "no API key in config/bazarr/config/config.yaml"; return 1; }
   h=(-H "X-API-KEY: $key")
 
-  # Keep any profiles already there; add an English one if it's missing.
+  # The English profile, rebuilt every run so it always matches this script:
+  #   1. English, hi False: "hearing-impaired not required". Bazarr scores normal subtitles
+  #      above HI ones, so it takes normal when it can and HI when that's all there is.
+  #   2. English forced: just the foreign-language lines (a film's alien or Spanish scenes).
+  # Bazarr deletes any profile left out of what we send, so the others are sent back as-is.
   profiles=$(req GET "$BAZARR/api/system/languages/profiles" "${h[@]}") || { bad "read language profiles"; return 1; }
-  profiles=$(jq -c 'if any(.[]; .name=="English") then . else
-    . + [{profileId: ((map(.profileId) | max // 0) + 1), name: "English", cutoff: null,
-          items: [{id: 1, language: "en", audio_exclude: "False", audio_only_include: "False",
-                   hi: "False", forced: "False"}],
-          mustContain: [], mustNotContain: [], originalFormat: 0, tag: null}] end' <<<"$profiles")
+  profiles=$(jq -c '
+    ((map(select(.name=="English"))[0].profileId) // ((map(.profileId) | max // 0) + 1)) as $id
+    | map(select(.name != "English"))
+    + [{profileId: $id, name: "English", cutoff: null,
+        items: [{id: 1, language: "en", audio_exclude: "False", audio_only_include: "False",
+                 hi: "False", forced: "False"},
+                {id: 2, language: "en", audio_exclude: "False", audio_only_include: "False",
+                 hi: "False", forced: "True"}],
+        mustContain: [], mustNotContain: [], originalFormat: 0, tag: null}]' <<<"$profiles")
   english=$(jq '[.[] | select(.name=="English")][0].profileId' <<<"$profiles")
+
+  local p providers=()
+  for p in "${BAZARR_PROVIDERS[@]}"; do providers+=(--data-urlencode "settings-general-enabled_providers=$p"); done
+  local login=()
+  [ -n "${OPENSUBTITLESCOM_USER:-}" ] && [ -n "${OPENSUBTITLESCOM_PASS:-}" ] && login=(
+    --data-urlencode "settings-opensubtitlescom-username=$OPENSUBTITLESCOM_USER"
+    --data-urlencode "settings-opensubtitlescom-password=$OPENSUBTITLESCOM_PASS")
 
   req POST "$BAZARR/api/system/settings" "${h[@]}" \
     --data-urlencode "settings-general-use_sonarr=true" \
@@ -225,9 +257,18 @@ bazarr() {
     --data-urlencode "settings-general-serie_default_enabled=true" \
     --data-urlencode "settings-general-serie_default_profile=$english" \
     --data-urlencode "settings-general-movie_default_enabled=true" \
-    --data-urlencode "settings-general-movie_default_profile=$english" >/dev/null \
+    --data-urlencode "settings-general-movie_default_profile=$english" \
+    --data-urlencode "settings-general-ignore_pgs_subs=true" \
+    --data-urlencode "settings-general-ignore_vobsub_subs=true" \
+    "${providers[@]}" "${login[@]}" >/dev/null \
     || { bad "save settings"; return 1; }
-  ok "English profile (id $english), the default for new shows and movies"
+  ok "English profile (id $english): normal subs, HI as fallback, forced; default for new shows and movies"
+  ok "providers: ${BAZARR_PROVIDERS[*]}"
+  if [ ${#login[@]} -gt 0 ]; then ok "OpenSubtitles.com login sent"
+  else ok "OpenSubtitles.com login left as it is (set OPENSUBTITLESCOM_USER/_PASS to change it)"; fi
+  # Image subtitles (PGS, VobSub) inside a file don't count as "has English", because
+  # most TV apps can't draw them and Jellyfin has to burn them in, re-encoding the video.
+  ok "embedded PGS/VobSub subtitles ignored, so a text .srt is fetched instead"
 
   # Bazarr reports the Sonarr/Radarr versions once it has reached them.
   local i
@@ -239,18 +280,51 @@ bazarr() {
   local sv rv
   sv=$(jq -r '.data.sonarr_version // ""' <<<"$status" 2>/dev/null)
   rv=$(jq -r '.data.radarr_version // ""' <<<"$status" 2>/dev/null)
-  [ -n "$sv" ] && ok "connected to Sonarr $sv at sonarr:8989" || bad "Bazarr can't reach Sonarr"
-  [ -n "$rv" ] && ok "connected to Radarr $rv at radarr:7878" || bad "Bazarr can't reach Radarr"
+  [ -n "$sv" ] && ok "connected to Sonarr $sv at sonarr:8989" || { bad "Bazarr can't reach Sonarr"; return 1; }
+  [ -n "$rv" ] && ok "connected to Radarr $rv at radarr:7878" || { bad "Bazarr can't reach Radarr"; return 1; }
+
+  # Pull the full library in, then give everything the English profile. The default
+  # profile only applies to shows and movies added after it was set.
+  bz_task update_series && bz_task update_movies || { bad "sync from Sonarr/Radarr"; return 1; }
+  local kind idf ids args n
+  for kind in series movies; do
+    [ $kind = series ] && idf=sonarrSeriesId || idf=radarrId
+    ids=$(req GET "$BAZARR/api/$kind" "${h[@]}" | jq -r ".data[].$idf") || { bad "list $kind"; continue; }
+    args=(); n=0
+    for i in $ids; do
+      args+=(--data-urlencode "$([ $kind = series ] && echo seriesid || echo radarrid)=$i"
+             --data-urlencode "profileid=$english"); n=$((n+1))
+    done
+    if [ $n -gt 0 ]; then
+      req POST "$BAZARR/api/$kind" "${h[@]}" "${args[@]}" >/dev/null || { bad "set profile on $kind"; continue; }
+    fi
+    ok "synced $n $kind, all on the English profile"
+  done
+
+  # Search now rather than waiting for the six-hourly run. Downloads keep going in the
+  # background; Bazarr's History page shows them arrive.
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode taskid=wanted_search_missing_subtitles_series >/dev/null &&
+  req POST "$BAZARR/api/system/tasks" "${h[@]}" --data-urlencode taskid=wanted_search_missing_subtitles_movies >/dev/null \
+    && ok "search for missing subtitles started (episodes and movies)" || bad "start missing-subtitles search"
 }
 
 # ---------------------------------------------------------------------- Jellyfin
 jf_auth() { echo "MediaBrowser Client=\"netflixx-configure\", Device=\"stx-server\", DeviceId=\"netflixx-configure\", Version=\"1.0\"${1:+, Token=\"$1\"}"; }
 
+# jf_signin: sign in as the Jellyfin admin; sets JF_H to the header for later calls.
+jf_signin() {
+  local token
+  token=$(json POST "$JELLYFIN/Users/AuthenticateByName" \
+    "$(jq -n --arg u "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Username:$u, Pw:$p}')" \
+    -H "Authorization: $(jf_auth)" | jq -r .AccessToken) || { bad "sign in as $JELLYFIN_USER"; return 1; }
+  JF_H=(-H "Authorization: $(jf_auth "$token")")
+}
+
 jellyfin() {
   echo "Jellyfin"
   ask JELLYFIN_USER "Jellyfin admin username"
   ask JELLYFIN_PASS "Jellyfin admin password" secret
-  local done_ creds token h
+  local done_ creds h
   done_=$(req GET "$JELLYFIN/System/Info/Public" | jq -r .StartupWizardCompleted) || { bad "not answering"; return 1; }
   creds=$(jq -n --arg n "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Name:$n, Password:$p}')
   if [ "$done_" != true ]; then
@@ -265,10 +339,8 @@ jellyfin() {
     ok "startup wizard was already finished"
   fi
 
-  token=$(json POST "$JELLYFIN/Users/AuthenticateByName" \
-    "$(jq -n --arg u "$JELLYFIN_USER" --arg p "$JELLYFIN_PASS" '{Username:$u, Pw:$p}')" \
-    -H "Authorization: $(jf_auth)" | jq -r .AccessToken) || { bad "sign in as $JELLYFIN_USER"; return 1; }
-  h=(-H "Authorization: $(jf_auth "$token")")
+  jf_signin || return 1
+  h=("${JF_H[@]}")
 
   local folders lib name type path
   folders=$(req GET "$JELLYFIN/Library/VirtualFolders" "${h[@]}") || { bad "read libraries"; return 1; }
@@ -299,6 +371,99 @@ jellyfin() {
   else
     bad "transcoding settings didn't stick"
   fi
+  req POST "$JELLYFIN/Sessions/Logout" "${h[@]}" >/dev/null || true
+}
+
+# ------------------------------------------------------------- Intro Skipper
+# Finds intros, recaps, credits and previews by comparing the audio of episodes in a
+# season, and saves them as Jellyfin "media segments" that the TV app can skip.
+# Repository URL from the project's README; it answers each Jellyfin with the builds made
+# for that version (10.11.x gets the 1.10.11.x line).
+INTRO_SKIPPER_REPO=https://intro-skipper.org/manifest.json
+INTRO_SKIPPER_NAME="Intro Skipper"
+
+jf_wait() { # jf_wait: wait up to 3 min for Jellyfin to answer again after a restart
+  local i
+  sleep 10
+  for i in $(seq 1 36); do
+    req GET "$JELLYFIN/System/Info/Public" >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+
+introskipper() {
+  echo "Intro Skipper"
+  ask JELLYFIN_USER "Jellyfin admin username"
+  ask JELLYFIN_PASS "Jellyfin admin password" secret
+  jf_signin || return 1
+  local h=("${JF_H[@]}") repos ver abi pkg pick plugins
+
+  ver=$(req GET "$JELLYFIN/System/Info/Public" | jq -r .Version) || { bad "not answering"; return 1; }
+  abi=$(cut -d. -f1-2 <<<"$ver")   # 10.11.3 -> 10.11
+
+  # 1. Plugin repository, added next to whatever is there already.
+  repos=$(req GET "$JELLYFIN/Repositories" "${h[@]}") || { bad "read repositories"; return 1; }
+  if jq -e --arg u "$INTRO_SKIPPER_REPO" 'any(.[]; .Url==$u)' <<<"$repos" >/dev/null; then
+    ok "repository $INTRO_SKIPPER_REPO (already there)"
+  else
+    json POST "$JELLYFIN/Repositories" \
+      "$(jq -c --arg u "$INTRO_SKIPPER_REPO" '. + [{Name:"Intro Skipper", Url:$u, Enabled:true}]' <<<"$repos")" \
+      "${h[@]}" >/dev/null && ok "repository $INTRO_SKIPPER_REPO" || { bad "add repository"; return 1; }
+  fi
+
+  # 2. Install the newest build made for this Jellyfin (targetAbi 10.11.x), unless it's in.
+  plugins=$(req GET "$JELLYFIN/Plugins" "${h[@]}") || { bad "read plugins"; return 1; }
+  if jq -e --arg n "$INTRO_SKIPPER_NAME" 'any(.[]; .Name==$n)' <<<"$plugins" >/dev/null; then
+    ok "plugin installed: $(jq -r --arg n "$INTRO_SKIPPER_NAME" '.[] | select(.Name==$n) | "\(.Version), \(.Status)"' <<<"$plugins")"
+  else
+    pkg=$(req GET "$JELLYFIN/Packages" "${h[@]}") || { bad "read plugin catalogue"; return 1; }
+    pick=$(jq -c --arg n "$INTRO_SKIPPER_NAME" --arg abi "$abi." '
+      [.[] | select(.name==$n)][0] as $p | $p.versions
+      | map(select(.targetAbi | startswith($abi)))
+      | sort_by(.version | split(".") | map(tonumber)) | last
+      | if . then {guid: $p.guid, version, repositoryUrl} else empty end' <<<"$pkg")
+    [ -n "$pick" ] || { bad "no $INTRO_SKIPPER_NAME build for Jellyfin $abi in the catalogue"; return 1; }
+    req POST "$JELLYFIN/Packages/Installed/$(jq -rn --arg n "$INTRO_SKIPPER_NAME" '$n|@uri')?$(jq -r '
+        "assemblyGuid=\(.guid)&version=\(.version)&repositoryUrl=\(.repositoryUrl|@uri)"' <<<"$pick")" \
+      "${h[@]}" >/dev/null || { bad "install $INTRO_SKIPPER_NAME"; return 1; }
+    ok "installing $INTRO_SKIPPER_NAME $(jq -r .version <<<"$pick") for Jellyfin $ver"
+    local i
+    for i in $(seq 1 30); do   # it downloads in the background; wait for it to land
+      sleep 2
+      req GET "$JELLYFIN/Plugins" "${h[@]}" | jq -e --arg n "$INTRO_SKIPPER_NAME" 'any(.[]; .Name==$n)' >/dev/null && break
+    done
+    req POST "$JELLYFIN/System/Restart" "${h[@]}" >/dev/null || { bad "restart Jellyfin"; return 1; }
+    jf_wait || { bad "Jellyfin didn't come back after the restart"; return 1; }
+    jf_signin || return 1; h=("${JF_H[@]}")
+    plugins=$(req GET "$JELLYFIN/Plugins" "${h[@]}")
+    [ "$(jq -r --arg n "$INTRO_SKIPPER_NAME" '.[] | select(.Name==$n) | .Status' <<<"$plugins")" = Active ] \
+      && ok "Jellyfin restarted, plugin active" || { bad "plugin not active after restart (Dashboard > Plugins)"; return 1; }
+  fi
+
+  # 3. Only the TV library. It has no library list of its own; Jellyfin's per-library
+  #    "media segment providers" setting decides. 10.11 matches a provider by its id,
+  #    newer versions by its name, so both go in. The id is Jellyfin's GetProviderId:
+  #    MD5 of the lower-case name as UTF-16, read as a .NET Guid (not a plain md5sum).
+  local folders movies opts pid=b0338b450421c081992860f1d02f261f
+  folders=$(req GET "$JELLYFIN/Library/VirtualFolders" "${h[@]}") || { bad "read libraries"; return 1; }
+  movies=$(jq -c '[.[] | select(.CollectionType=="movies")][]' <<<"$folders")
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
+    opts=$(jq -c --arg n "$INTRO_SKIPPER_NAME" --arg pid "$pid" '{Id: .ItemId, LibraryOptions: (.LibraryOptions
+      | .DisabledMediaSegmentProviders = (((.DisabledMediaSegmentProviders // []) + [$n, $pid]) | unique))}' <<<"$lib")
+    json POST "$JELLYFIN/Library/VirtualFolders/LibraryOptions" "$opts" "${h[@]}" >/dev/null \
+      && ok "off for the $(jq -r .Name <<<"$lib") library (TV only)" || bad "turn off for $(jq -r .Name <<<"$lib")"
+  done <<<"$movies"
+
+  # 4. Run the detection now; afterwards it runs on its own for new episodes. A whole
+  #    library takes a while (it reads each episode's audio), so this doesn't wait.
+  local task
+  task=$(req GET "$JELLYFIN/ScheduledTasks" "${h[@]}" | jq -r '.[] | select(.Key=="IntroSkipperDetectSegmentsTask") | .Id')
+  [ -n "$task" ] || { bad "detection task not found"; return 1; }
+  req POST "$JELLYFIN/ScheduledTasks/Running/$task" "${h[@]}" >/dev/null \
+    && ok "detection started (Dashboard > Scheduled Tasks > Detect and Analyze Media Segments)" \
+    || bad "start detection"
   req POST "$JELLYFIN/Sessions/Logout" "${h[@]}" >/dev/null || true
 }
 
@@ -362,10 +527,10 @@ seerr_arr() {
 
 # ---------------------------------------------------------------------------------
 steps=("$@")
-[ ${#steps[@]} -eq 0 ] && steps=(qbittorrent sonarr radarr prowlarr bazarr jellyfin seerr)
+[ ${#steps[@]} -eq 0 ] && steps=(qbittorrent sonarr radarr prowlarr bazarr jellyfin introskipper seerr)
 for s in "${steps[@]}"; do
   case "$s" in
-    qbittorrent|sonarr|radarr|prowlarr|bazarr|jellyfin|seerr) "$s" || failed=1 ;;
+    qbittorrent|sonarr|radarr|prowlarr|bazarr|jellyfin|introskipper|seerr) "$s" || failed=1 ;;
     *) echo "Unknown step: $s"; failed=1 ;;
   esac
 done
