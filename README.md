@@ -24,6 +24,7 @@ Seerr ──▶ Sonarr / Radarr ◀── Prowlarr (indexers)
 | qBittorrent | 8081 | Downloads. Lives inside Gluetun's network, so no VPN means no traffic. |
 | Bazarr | 6767 | Fetches subtitles for everything in the library. |
 | Jellyfin | 8096 | Streams it all, with Intel Quick Sync transcoding. |
+| Top 10 | 5056 | Netflix's official weekly US Top 10, for the Netflixx TV app's Discover page. |
 | AdGuard Home | 3053 | Blocks ads and tracking for the TV, by DNS. Separate, in `adblock/`. |
 
 qBittorrent is on 8081 because openGym's web container already has 8080.
@@ -157,6 +158,23 @@ file: change `--nx-accent` for a different accent.
 
 If a user has turned on "Disable server-provided custom CSS" in their own display
 settings, they won't see it.
+
+## Netflix Top 10 for the TV app
+
+The Netflixx TV app's Discover page opens with a Top 10 section, one row per streaming
+service. Netflix is the only one that publishes an official Top 10, as a ~34 MB file of
+every country's weekly lists. The `top10` container keeps the newest US week, matches each
+title to TMDB through Seerr, and serves it at `http://stx-server:5056/netflix`. The app
+finds it next to Seerr, on the same host. The other services' rows come from TMDB through
+Seerr: popular, recent titles with enough votes.
+
+- Netflix updates the list on Tuesdays. The container checks every 6 hours and only
+  downloads again when the file has changed. It retries a failed download after 15 minutes.
+- It runs on the host's network for its IPv6: Netflix has refused this server's IPv4 for a
+  while after repeated downloads, and Docker's network here is IPv4 only.
+- Another country: set `TOP10_COUNTRY` in `.env` (a two-letter code), then
+  `docker compose up -d top10`.
+- Check it: `curl -s http://stx-server:5056/netflix | jq '.week, .items[].title'`.
 
 ## Block ads on the TV
 
