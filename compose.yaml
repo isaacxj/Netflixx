@@ -1,6 +1,7 @@
 # The media stack on stx-server: Jellyfin plus the apps that fill it.
 #
 #   Seerr      request a movie or show (the page you actually use)
+#   top10      Netflix's weekly Top 10, for the TV app's Discover page
 #   Sonarr     TV: tracks shows, searches, renames and files episodes
 #   Radarr     movies: the same job for films
 #   Prowlarr   keeps the indexer list and hands it to Sonarr and Radarr
@@ -65,6 +66,36 @@ services:
         max-file: "3"
     labels:
       stx.app: seerr
+
+  # Netflix's official weekly Top 10 for the TV app's Discover page, matched to TMDB
+  # through Seerr. Netflix's file is ~34 MB; this serves the one week the TV needs.
+  top10:
+    image: python:3.13-alpine
+    container_name: top10
+    restart: unless-stopped
+    user: ${PUID:-1000}:${PGID:-1000}
+    command: python -u /app/top10.py
+    # The host's network, for its IPv6: Netflix has refused this server's IPv4 for a
+    # while after repeated downloads, and Docker's own network here is IPv4 only.
+    network_mode: host
+    environment:
+      TZ: ${TZ:-America/Chicago}
+      COUNTRY: ${TOP10_COUNTRY:-US}
+      SEERR_URL: http://127.0.0.1:5055
+      PORT: 5056
+    volumes:
+      - ./top10:/app:ro
+      - ./config/top10:/data
+      - ./config/seerr/settings.json:/seerr/settings.json:ro   # just for its API key
+    depends_on:
+      - seerr
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    labels:
+      stx.app: top10
 
   # ---------------------------------------------------------- library managers
   # Sonarr, Radarr and qBittorrent see the whole data drive as one /data mount,
